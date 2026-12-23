@@ -38,7 +38,20 @@ temperature.
   capacity), cycle count, and macOS's thermal state for the machine
 - Model, processor and macOS version
 
-It refreshes every 5 seconds. Right-click it to quit.
+It refreshes every 5 seconds. Right-click it for options and to quit.
+
+### Moving and hiding
+
+- **Drag** it anywhere. It shrinks to the pill while you move it.
+- Drop it near the **top, left or right edge** and it docks there, turning
+  upright on the sides. After about two seconds without the pointer over it, it
+  tucks away into a thin tab filled to the charge level. Point at the tab to
+  bring it back.
+- Drop it **anywhere else** and it stays put, always visible.
+- **Click** to keep it open. It won't hide while it is pinned.
+- Right-click to turn off auto-hide or move it back to the top centre.
+
+It remembers its position and the auto-hide setting.
 
 ### Colours
 
@@ -85,14 +98,15 @@ interfaces:
 - **The `AppleSmartBattery` IORegistry entry** for cell voltages, temperature,
   current, cycle count, capacities and charger details.
 
-It needs no permissions, makes no network requests and stores nothing.
+It needs no permissions and makes no network requests. It stores only its
+position and the auto-hide setting.
 
 ## Limitations
 
 - Developed and tested on an Intel MacBook Pro (2019, three-cell battery).
   The build is universal, but the IORegistry fields can differ on Apple
   Silicon. Issues and pull requests with readings from other Macs are welcome.
-- The pill appears on the display that holds the menu bar.
+- The pill starts on the display that holds the menu bar. Drag it to use another.
 - On a Mac with no battery it shows "No battery found".
 
 ## Licence
