@@ -1,6 +1,7 @@
-// Battery Island: a small floating pill at the top of the screen that shows
-// battery charge, per-cell voltages, temperature and machine details.
-// Hover to expand, click to keep it open, right-click to quit.
+// Battery Island: a small floating pill that shows battery charge, per-cell
+// voltages, temperature and machine details.
+// Hover to expand, click to keep it open, drag to move it, right-click for
+// options. Docked at the top or a side, it tucks away into a thin tab.
 
 import AppKit
 import SwiftUI
@@ -169,13 +170,25 @@ enum Machine {
 
 // MARK: - State
 
+/// How much of the island is showing.
+enum Mode { case tab, pill, card }
+
+/// Where the island lives. Docked positions can auto-hide; a free one stays put.
+enum Dock: String {
+    case top, left, right, free
+    var onSide: Bool { self == .left || self == .right }
+}
+
 @MainActor
 final class Model: ObservableObject {
     @Published var snap = Battery.read()
-    @Published var expanded = false
+    @Published var mode = Mode.pill
+    @Published var dock = Dock.top
     @Published var pinned = false
-    var onResize: ((Bool) -> Void)?
-    private var hovering = false
+    @Published var autoHide = true
+    var onTogglePin: () -> Void = {}
+    var onToggleAutoHide: () -> Void = {}
+    var onResetPosition: () -> Void = {}
     private var timer: Timer?
 
     init() {
@@ -185,30 +198,6 @@ final class Model: ObservableObject {
     }
 
     func refresh() { snap = Battery.read() }
-
-    func hover(_ inside: Bool) {
-        hovering = inside
-        if inside {
-            setExpanded(true)
-        } else if !pinned {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self, !self.hovering, !self.pinned else { return }
-                self.setExpanded(false)
-            }
-        }
-    }
-
-    func togglePin() {
-        pinned.toggle()
-        setExpanded(pinned || hovering)
-    }
-
-    private func setExpanded(_ e: Bool) {
-        guard e != expanded else { return }
-        if e { refresh() }
-        expanded = e
-        onResize?(e)
-    }
 }
 
 // MARK: - Views
@@ -307,6 +296,35 @@ struct Collapsed: View {
     }
 }
 
+/// The pill turned to run along a side edge.
+struct CollapsedSide: View {
+    var s: Snapshot
+
+    var body: some View {
+        VStack(spacing: 7) {
+            Ring(fraction: Double(s.percent) / 100, tone: s.percentTone, charging: s.charging, lineWidth: 3)
+                .frame(width: 18, height: 18)
+            Text("\(s.percent)%").font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit()
+                .lineLimit(1).fixedSize()
+            if s.charging {
+                Image(systemName: "bolt.fill").font(.system(size: 10)).foregroundColor(Tone.good.color)
+            } else if s.state.1 == .warn && s.external {
+                Image(systemName: "pause.fill").font(.system(size: 9)).foregroundColor(Tone.warn.color)
+            }
+            Spacer(minLength: 0)
+            HStack(alignment: .bottom, spacing: 3) {
+                ForEach(Array(s.cells.enumerated()), id: \.offset) { _, mv in
+                    CellBar(mv: mv, tone: s.cellTone(mv), width: 5, height: 22)
+                }
+            }
+            Text(String(format: "%.0f°", s.tempC))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundColor(s.tempTone.color)
+        }
+        .padding(.vertical, 13)
+    }
+}
+
 struct Expanded: View {
     var s: Snapshot
     var pinned: Bool
@@ -380,17 +398,40 @@ struct Expanded: View {
     }
 }
 
+/// What stays visible while tucked away: a thin bar filled to the charge level.
+struct EdgeTab: View {
+    var s: Snapshot
+    var vertical: Bool
+
+    var body: some View {
+        GeometryReader { g in
+            let f = max(0.05, min(1, CGFloat(s.percent) / 100))
+            ZStack(alignment: vertical ? .bottom : .leading) {
+                Capsule().fill(Color.white.opacity(0.2))
+                Capsule().fill(s.percentTone.color)
+                    .frame(width: vertical ? nil : g.size.width * f,
+                           height: vertical ? g.size.height * f : nil)
+            }
+        }
+        .padding(2)
+    }
+}
+
 struct IslandView: View {
     @ObservedObject var model: Model
 
     var body: some View {
         let s = model.snap
         ZStack {
-            RoundedRectangle(cornerRadius: model.expanded ? 26 : 16, style: .continuous).fill(Color.black)
-            if !s.available {
+            RoundedRectangle(cornerRadius: model.mode == .card ? 26 : model.mode == .pill ? 16 : 4, style: .continuous).fill(Color.black)
+            if model.mode == .tab {
+                EdgeTab(s: s, vertical: model.dock.onSide).transition(.opacity)
+            } else if !s.available {
                 Text("No battery found").font(.system(size: 12))
-            } else if model.expanded {
+            } else if model.mode == .card {
                 Expanded(s: s, pinned: model.pinned).transition(.opacity)
+            } else if model.dock.onSide {
+                CollapsedSide(s: s).transition(.opacity)
             } else {
                 Collapsed(s: s).transition(.opacity)
             }
@@ -398,13 +439,17 @@ struct IslandView: View {
         .foregroundColor(.white)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .onTapGesture { model.togglePin() }
+        // Clicks and drags are handled by IslandPanel.
+        .accessibilityAction { model.onTogglePin() }
         .contextMenu {
-            Button(model.pinned ? "Unpin" : "Keep open") { model.togglePin() }
+            Button(model.pinned ? "Unpin" : "Keep open") { model.onTogglePin() }
+            Toggle("Auto-hide at screen edges",
+                   isOn: Binding(get: { model.autoHide }, set: { _ in model.onToggleAutoHide() }))
+            Button("Move to top centre") { model.onResetPosition() }
             Divider()
             Button("Quit Battery Island") { NSApp.terminate(nil) }
         }
-        .animation(.easeInOut(duration: 0.2), value: model.expanded)
+        .animation(.easeInOut(duration: 0.2), value: model.mode)
     }
 }
 
@@ -413,11 +458,43 @@ struct IslandView: View {
 final class IslandPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    var onClick: () -> Void = {}
+    var onDragStart: () -> Void = {}
+    var onDragMove: () -> Void = {}
+    var onDragEnd: () -> Void = {}
+    var mouse: () -> NSPoint = { NSEvent.mouseLocation }
+    private var downAt: NSPoint?
+    private var dragging = false
+
+    /// Tells a click from a drag before SwiftUI sees either. Control-click still
+    /// goes through, so it opens the context menu.
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown where !event.modifierFlags.contains(.control):
+            downAt = mouse()
+            dragging = false
+        case .leftMouseDragged where downAt != nil:
+            let from = downAt!, now = mouse()
+            if !dragging && hypot(now.x - from.x, now.y - from.y) > 4 {
+                dragging = true
+                onDragStart()
+            }
+            if dragging { onDragMove() }
+        case .leftMouseUp where downAt != nil:
+            let wasDrag = dragging
+            downAt = nil
+            dragging = false
+            if wasDrag { onDragEnd() } else { onClick() }
+        default:
+            super.sendEvent(event)
+        }
+    }
 }
 
 /// Hosting view that reports hover even though this app is never active.
 final class HoverHost<V: View>: NSHostingView<V> {
-    var onHover: ((Bool) -> Void)?
+    var onHover: () -> Void = {}
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -427,8 +504,8 @@ final class HoverHost<V: View>: NSHostingView<V> {
                                        owner: self,
                                        userInfo: ["island": true]))
     }
-    override func mouseEntered(with event: NSEvent) { super.mouseEntered(with: event); onHover?(true) }
-    override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); onHover?(false) }
+    override func mouseEntered(with event: NSEvent) { super.mouseEntered(with: event); onHover() }
+    override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); onHover() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
@@ -436,11 +513,28 @@ final class HoverHost<V: View>: NSHostingView<V> {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = Model()
     var panel: IslandPanel!
-    let collapsedSize = NSSize(width: 220, height: 32)
-    let expandedSize = NSSize(width: 400, height: 276)
+    var mouse: () -> NSPoint = { NSEvent.mouseLocation }
+    var defaults = UserDefaults.standard
+
+    let pillSize = NSSize(width: 220, height: 32)
+    let sidePillSize = NSSize(width: 44, height: 150)
+    let cardSize = NSSize(width: 400, height: 276)
+    let tabLength: CGFloat = 90
+    let tabThickness: CGFloat = 8
+    let snapDistance: CGFloat = 40
+
+    /// Centre of the pill in screen coordinates; nil means top centre.
+    private var anchor: NSPoint?
+    private var dragging = false
+    /// After a drop the pointer is still over the pill. Don't open until it leaves.
+    private var ignoreHover = false
+    private var insideSince: Date?
+    private var outsideSince: Date?
+    private var ticker: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        panel = IslandPanel(contentRect: frame(for: collapsedSize),
+        restore()
+        panel = IslandPanel(contentRect: frame(for: .pill),
                             styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.isOpaque = false
@@ -449,40 +543,222 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
+        panel.mouse = { [weak self] in self?.mouse() ?? .zero }
+        panel.onClick = { [weak self] in self?.togglePin() }
+        panel.onDragStart = { [weak self] in self?.dragStart() }
+        panel.onDragMove = { [weak self] in self?.dragMove() }
+        panel.onDragEnd = { [weak self] in self?.dragEnd() }
 
         let host = HoverHost(rootView: IslandView(model: model))
-        host.onHover = { [weak self] inside in self?.model.hover(inside) }
+        host.sizingOptions = []   // the panel sets the size, not the content
+        host.onHover = { [weak self] in self?.wake() }
         panel.contentView = host
         panel.orderFrontRegardless()
 
-        model.onResize = { [weak self] e in self?.resize(expanded: e) }
+        model.onTogglePin = { [weak self] in self?.togglePin() }
+        model.onToggleAutoHide = { [weak self] in
+            guard let self else { return }
+            self.model.autoHide.toggle()
+            self.save()
+            self.wake()
+        }
+        model.onResetPosition = { [weak self] in
+            guard let self else { return }
+            self.model.dock = .top
+            self.anchor = nil
+            self.save()
+            self.place()
+            self.wake()
+        }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.panel.setFrame(self.frame(for: self.model.expanded ? self.expandedSize : self.collapsedSize),
-                                    display: true)
+            Task { @MainActor in self?.place(animated: false) }
+        }
+        wake()
+    }
+
+    // MARK: Showing and hiding
+
+    var restingMode: Mode { model.autoHide && model.dock != .free ? .tab : .pill }
+
+    /// Runs `tick` until the island is back at rest. The pointer position is
+    /// checked directly because enter and exit events go missing while the
+    /// window itself is changing size.
+    func wake() {
+        if ticker == nil {
+            ticker = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.tick() }
+            }
+        }
+        tick()
+    }
+
+    private func sleep() {
+        ticker?.invalidate()
+        ticker = nil
+        insideSince = nil
+        outsideSince = nil
+    }
+
+    func tick() {
+        if dragging { return }
+        if model.pinned {
+            show(.card)
+            sleep()
+            return
+        }
+        let now = Date()
+        let inside = panel.frame.insetBy(dx: -1, dy: -1).contains(mouse())
+        if inside {
+            outsideSince = nil
+            if ignoreHover { return }
+            let since = insideSince ?? now
+            insideSince = since
+            // A short dwell on the tab, so brushing the edge doesn't open it.
+            if model.mode != .tab || now.timeIntervalSince(since) >= 0.2 { show(.card) }
+        } else {
+            ignoreHover = false
+            insideSince = nil
+            let since = outsideSince ?? now
+            outsideSince = since
+            let away = now.timeIntervalSince(since)
+            if model.mode == .card {
+                if away >= 0.4 { show(.pill) }
+            } else if model.mode == restingMode {
+                sleep()
+            } else if model.mode == .tab {
+                show(.pill)
+            } else if away >= 2 {
+                show(.tab)
             }
         }
     }
 
-    /// Top centre of the screen that holds the menu bar, just below the menu bar.
-    /// visibleFrame excludes the menu bar (and the Dock), so its top edge is the
-    /// bottom of the menu bar.
-    func frame(for size: NSSize) -> NSRect {
-        let screen = NSScreen.screens.first ?? NSScreen.main
-        let f = screen?.frame ?? .zero
-        let top = screen?.visibleFrame.maxY ?? f.maxY
-        return NSRect(x: f.midX - size.width / 2, y: top - size.height - 6,
-                      width: size.width, height: size.height)
+    private func show(_ mode: Mode) {
+        guard mode != model.mode else { return }
+        if mode == .card { model.refresh() }
+        model.mode = mode
+        place()
     }
 
-    func resize(expanded: Bool) {
-        let target = frame(for: expanded ? expandedSize : collapsedSize)
+    func togglePin() {
+        model.pinned.toggle()
+        ignoreHover = false
+        wake()
+    }
+
+    // MARK: Dragging
+
+    /// Shrinks to the pill, centred under the pointer, and follows it.
+    private func dragStart() {
+        dragging = true
+        model.mode = .pill
+        dragMove()
+    }
+
+    /// The pill turns upright as soon as it comes within reach of a side.
+    private func dragMove() {
+        model.dock = dock(at: mouse())
+        let size = model.dock.onSide ? sidePillSize : pillSize
+        move(to: centred(size, on: mouse()), duration: 0)
+    }
+
+    private func dragEnd() {
+        let m = mouse()
+        model.dock = dock(at: m)
+        let r = clamp(centred(model.dock.onSide ? sidePillSize : pillSize, on: m), to: screen(at: m).visibleFrame)
+        anchor = NSPoint(x: r.midX, y: r.midY)
+        save()
+        dragging = false
+        ignoreHover = true
+        place()
+        wake()
+    }
+
+    /// The nearest of top, left and right if close enough, else free. Always
+    /// measured with the horizontal pill, so turning it can't change the answer.
+    private func dock(at p: NSPoint) -> Dock {
+        let area = screen(at: p).visibleFrame
+        let pill = centred(pillSize, on: p)
+        let gaps: [(Dock, CGFloat)] = [(.top, area.maxY - pill.maxY),
+                                       (.left, pill.minX - area.minX),
+                                       (.right, area.maxX - pill.maxX)]
+        let nearest = gaps.min { $0.1 < $1.1 }!
+        return nearest.1 < snapDistance ? nearest.0 : .free
+    }
+
+    private func centred(_ size: NSSize, on p: NSPoint) -> NSRect {
+        NSRect(x: p.x - size.width / 2, y: p.y - size.height / 2, width: size.width, height: size.height)
+    }
+
+    // MARK: Position
+
+    private func screen(at p: NSPoint) -> NSScreen {
+        NSScreen.screens.first { NSMouseInRect(p, $0.frame, false) } ?? NSScreen.screens[0]
+    }
+
+    private func clamp(_ r: NSRect, to area: NSRect) -> NSRect {
+        var r = r
+        r.origin.x = max(area.minX, min(r.minX, area.maxX - r.width))
+        r.origin.y = max(area.minY, min(r.minY, area.maxY - r.height))
+        return r
+    }
+
+    /// visibleFrame leaves out the menu bar and the Dock, so "top" is just below
+    /// the menu bar. Docked frames sit flush with their edge: each size then
+    /// covers the smaller ones, and the pointer stays inside as it grows.
+    func frame(for mode: Mode) -> NSRect {
+        guard let main = NSScreen.screens.first else { return NSRect(origin: .zero, size: pillSize) }
+        let at = anchor ?? NSPoint(x: main.frame.midX, y: main.visibleFrame.maxY - pillSize.height / 2)
+        let area = screen(at: at).visibleFrame
+        let size: NSSize
+        switch mode {
+        case .card: size = cardSize
+        case .pill: size = model.dock.onSide ? sidePillSize : pillSize
+        case .tab: size = model.dock == .top ? NSSize(width: tabLength, height: tabThickness)
+                                             : NSSize(width: tabThickness, height: tabLength)
+        }
+        var r = NSRect(x: at.x - size.width / 2, y: at.y - size.height / 2, width: size.width, height: size.height)
+        switch model.dock {
+        case .top: r.origin.y = area.maxY - size.height
+        case .left: r.origin.x = area.minX
+        case .right: r.origin.x = area.maxX - size.width
+        case .free:
+            // Grow towards the middle of the screen.
+            r.origin.y = at.y > area.midY ? at.y + pillSize.height / 2 - size.height : at.y - pillSize.height / 2
+        }
+        return clamp(r, to: area)
+    }
+
+    private func place(animated: Bool = true) {
+        move(to: frame(for: model.mode), duration: animated && !reduceMotion ? 0.25 : 0)
+    }
+
+    private func move(to target: NSRect, duration: TimeInterval) {
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = reduceMotion ? 0 : 0.25
+            ctx.duration = duration
             ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             panel.animator().setFrame(target, display: true)
+        }
+    }
+
+    // MARK: Remembered settings
+
+    private func save() {
+        defaults.set(model.dock.rawValue, forKey: "dock")
+        defaults.set(model.autoHide, forKey: "autoHide")
+        if let a = anchor {
+            defaults.set([Double(a.x), Double(a.y)], forKey: "anchor")
+        } else {
+            defaults.removeObject(forKey: "anchor")
+        }
+    }
+
+    private func restore() {
+        if let d = defaults.string(forKey: "dock").flatMap(Dock.init) { model.dock = d }
+        if let h = defaults.object(forKey: "autoHide") as? Bool { model.autoHide = h }
+        if let a = defaults.array(forKey: "anchor") as? [Double], a.count == 2 {
+            anchor = NSPoint(x: a[0], y: a[1])
         }
     }
 }
